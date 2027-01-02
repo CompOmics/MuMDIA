@@ -276,10 +276,37 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **DeepLC 4.6.1 is pinned across all shipped environments and becomes the engine floor
+  (`MIN_DEEPLC_VERSION = (4, 6, 1)`), and per-run base-model RT calibration now uses
+  DeepLC 4.6.0's `LatentIRLSCalibration` (`scripts/deeplc_finetune.py`,
+  `env/console-requirements.txt`, `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`).**
+  `LatentIRLSCalibration` anchors on the best-correlating pretrained setup and fits an
+  L1-reweighted (IRLS) ridge residual directly in the shared 64-dimensional trunk
+  projection. DeepLC 4.6.0 is refused: its retrained default model had a 3 to 36 % higher
+  median retention-time error than the one of 4.5.x on 17 datasets under the same
+  calibration, and 4.6.1 has the 4.5.x model as its default again. Any positive
+  `rt_im_train.multihead_calibration` switches the calibration on.
+- **On the anchors of a bootstrap search (`rt_im_train.multihead_anchors`) the calibration
+  stays `MultiHeadRidgeCalibration`,** over the number of heads
+  `rt_im_train.multihead_calibration` gives. Those anchors hold few misidentifications, and
+  the ridge had the lower held-out 95th percentile error on 10 of 11 datasets; on seed
+  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
+  `calibration` field of the library's `.summary.json` names the one that ran.
 - **Dependency updates (#515).** mimalloc 3.7.3, arrow and parquet 60.3.0, mzdata 0.72,
   thiserror, tracing and tracing-subscriber in the engine; rusqlite 0.44, windows-sys 0.101,
   tauri 2.13.1, ureq and zip in the desktop application. The licence notices and the SBOM are
   regenerated. Supersedes Dependabot #506 to #512.
+
+### Fixed
+
+- **The neural-network rescorer picks a useful starting feature when none reaches 1 % FDR
+  (`scripts/nn_rescore_worker.py`).** The scan over the features returned the first column of
+  the table (`rt_error_abs`, ranked the wrong way round) when no feature found a target at the
+  training FDR in a whole fold. Loosening the cut-off on that column found nothing either, and
+  the pool was ranked by the untrained `prelim_score`, usually without identifications. The
+  scan is now repeated at the looser cut-offs, up to `MUMDIA_NN_INIT_FDR_MAX`. This happened in
+  the bootstrap search of low-input runs, which then kept the calibration on their few seed
+  anchors. Folds in which a feature reaches 1 % are scored as before.
 
 ## [0.24.0] - 2026-12-29
 

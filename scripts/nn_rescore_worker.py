@@ -83,10 +83,11 @@ run, so the defaults below are those of the worker run by hand:
     MUMDIA_NN_INIT_FDR_MAX = 0.05    first-iteration bootstrap only: when the init feature
                                      selects no positive at the training FDR over the
                                      whole fold, the threshold is loosened in steps
-                                     (0.02, 0.05, 0.1) up to this ceiling for that one
-                                     selection; every later iteration re-selects at the
-                                     training FDR on the model's own scores. 0 disables
-                                     the ladder and restores the hard error.
+                                     (0.02, 0.05, 0.1) up to this ceiling for the choice
+                                     of that feature and that one selection; every later
+                                     iteration re-selects at the training FDR on the
+                                     model's own scores. 0 disables the ladder and
+                                     restores the hard error.
     MUMDIA_NN_INIT_TOPK   = 0        > 0 sorts only a top-k window per feature in the init
                                      scan instead of the whole sample (7.2x on that phase).
                                      NOT exact: tie ordering at the window edge shifted 30 of
@@ -2692,6 +2693,26 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                       f"{sample_n}-row init sample; rescanning on {next_n} rows", flush=True)
                 del ysamp, init_idx
                 sample_n = next_n
+            if best_n <= 0:
+                # A scan without a single target returns column 0, whatever it holds, and the
+                # ladder below cannot loosen its way out of a column that ranks nothing. Pick
+                # the column at the ladder's own thresholds instead. `best_n` stays the count
+                # at TRAIN_FDR.
+                for fdr in (0.02, 0.05, 0.1):
+                    if fdr > INIT_FDR_MAX + 1e-12:
+                        break
+                    loose_j, loose_sign, loose_n, loose_col = scan_init_features(
+                        X, init_idx, ysamp, fdr, topk=init_topk,
+                        workers=scan_n, initializer=_fp_thread_init,
+                        max_bytes=_INIT_SCAN_CAP_BYTES, return_best_col=True,
+                    )
+                    if loose_n > 0:
+                        best_j, best_sign, best_col = loose_j, loose_sign, loose_col
+                        print(f"  seed {seed} fold {f}: no feature reaches {TRAIN_FDR:.0%} on the "
+                              f"whole fold; starting from the best one at {fdr:.0%} "
+                              f"({loose_n} targets)",
+                              flush=True)
+                        break
             del ysamp, init_idx
             _init_cache[f] = (best_j, best_sign, best_n, sample_n, scan_n)
         if best_col is not None:

@@ -76,18 +76,19 @@ Three environment specifications for local use ship with the repository:
 | Spec | Creates | Covers |
 |---|---|---|
 | `env/mumdia-rescore.yml` | `mumdia-rescore` (python 3.12) | the mokapot rescore path (mokapot 0.10.0); no torch, no DeepLC, no MS2PIP |
-| `env/mumdia-deeplc.yml` | `mumdia-deeplc` (python 3.11) | `deeplc_worker.py` and `deeplc_finetune.py` with DeepLC 4.5.1 (>= 4.5.0 required) and CPU torch 2.14.0, MS2PIP 4.2.0, IM2Deep, and the `nn_torch` rescorer, which needs torch, numpy, pandas and pyarrow |
+| `env/mumdia-deeplc.yml` | `mumdia-deeplc` (python 3.11) | `deeplc_worker.py` and `deeplc_finetune.py` with DeepLC 4.6.1 (>= 4.6.1 required) and CPU torch 2.14.0, MS2PIP 4.2.0, IM2Deep, and the `nn_torch` rescorer, which needs torch, numpy, pandas and pyarrow |
 | `env/mumdia-peptdeep.yml` | `mumdia-peptdeep` (python 3.11) | the AlphaPeptDeep fragment predictor (`peptdeep_worker.py`, peptdeep 1.5.1) |
 
 ```
 conda env create -f env/mumdia-deeplc.yml
 ```
 
-DeepLC must be 4.5.0 or newer. The 4.0.0a2 multitask preview overfits per-run
-fine-tuning badly enough to invert retention-time model rankings, the multi-head
-calibration needs 4.4.0 and the default projection cache 4.5.0, so an older version
-changes results and not only speed; `mumdia doctor` fails on one, and the
-engine refuses to launch the DeepLC workers with it.
+DeepLC must be 4.6.1 or newer. The 4.0.0a2 multitask preview overfits per-run
+fine-tuning badly enough to invert retention-time model rankings, the default
+projection cache needs 4.5.0, and per-run calibration uses `LatentIRLSCalibration`
+added in 4.6.0, so an older version changes results and not only speed;
+`mumdia doctor` fails on one, and the engine refuses to launch the DeepLC workers
+with it.
 
 You usually do not have to name the interpreters at all. A field set to `"auto"`,
 which is what `configs/examples/*.json` use, resolves through
@@ -96,7 +97,7 @@ which is what `configs/examples/*.json` use, resolves through
 that role's workers import, so activating the environment is normally enough. Name
 an absolute path when a machine has several candidates and you want to pin one; an
 explicit path is never second-guessed. DeepLC is discovered opportunistically under the
-default `rt_im_train.library_irt = auto`: found (and 4.5.0 or newer), a library-input
+default `rt_im_train.library_irt = auto`: found (and 4.6.1 or newer), a library-input
 run re-predicts the imported iRT with it; not found, the run keeps the imported values
 and says so, and `doctor` shows a `[note]` rather than a failure.
 

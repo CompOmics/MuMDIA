@@ -112,9 +112,9 @@ For the mapping from each conda environment to the config field that points at i
 | `rust/mumdia/crates/mumdia/src/stages/rescore.rs` | Call sites for mokapot/nn_torch (PIN) + entrapment (Parquet) sidecars |
 | `rust/mumdia/crates/mumdia/src/main.rs` | `doctor` env probe |
 | `env/docker-rescore.yml` | Docker env `rescore`: mokapot 0.10.0 + ms2pip 4.2.0 (py3.11) |
-| `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.5.1` (PyPI; the engine's floor is 4.5.0) + `im2deep>=2.0.0` + CPU torch (py3.11) |
+| `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.6.1` (PyPI; the engine's floor) + `im2deep>=2.0.0` + CPU torch (py3.11) |
 | `env/mumdia-rescore.yml` | Minimal portable env for the mokapot logreg rescore path (py3.12) |
-| `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: `deeplc==4.5.1` (`>= 4.5.0` floor) + `im2deep>=2.0.0` + CPU torch (py3.11) alongside MS2PIP 4.2.0 and torch 2.14.0 |
+| `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: `deeplc==4.6.1` (`>= 4.6.1` floor) + `im2deep>=2.0.0` + CPU torch (py3.11) alongside MS2PIP 4.2.0 and torch 2.14.0 |
 | `env/mumdia-peptdeep.yml` | Portable local env for the AlphaPeptDeep sidecar: peptdeep 1.5.1 (py3.11), separate because it pins the alphabase stack. peptdeep requires `numpy<2`, and pyarrow 26 refuses NumPy 1.x at import, so the env pins `pyarrow>=23.0.1,<26` (matching `env/docker-rescore.yml`, closing `PYSEC-2026-113` and moving off `19.0.1`) |
 
 ## Inputs and outputs
@@ -980,8 +980,9 @@ cores); `MUMDIA_MOKAPOT_WORKERS` (3, thread-based CV-fold parallelism).
 `MUMDIA_NN_STREAM_GB` (4), `MUMDIA_NN_CHUNK` (250000), `MUMDIA_NN_INIT_SAMPLE`
 (300000; when no feature reaches the training FDR on that sample the init scan is
 repeated on 4x the rows up to the whole fold), `MUMDIA_NN_INIT_FDR_MAX` (0.05; ceiling
-of the first-iteration bootstrap ladder 0.02/0.05/0.1 used only when the init feature
-selects no positive at the training FDR over the whole fold, 0 = hard error as before),
+of the first-iteration bootstrap ladder 0.02/0.05/0.1 used only when no feature
+selects a positive at the training FDR over the whole fold: the init feature is then the best
+one at the first step that finds any, 0 = hard error as before),
 `MUMDIA_NN_PARALLEL` (`auto`, the default since 2026-09-27; keyed fold training in child
 processes, see "Invariants" below) and
 `MUMDIA_NN_PARALLEL_THREADS`, the two caps on the init-scan threads
@@ -1430,17 +1431,19 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   `mumdia doctor` stays truthful.
 - **Conda envs.** The committed reproducible specs are `env/docker-rescore.yml`
   (env `rescore`: mokapot 0.10.0 + ms2pip 4.2.0, py3.11) and
-  `env/docker-deeplc.yml` (env `deeplc`: DeepLC 4.5.1 + CPU torch, py3.11); the
+  `env/docker-deeplc.yml` (env `deeplc`: DeepLC 4.6.1 + CPU torch, py3.11); the
   Docker configs point interpreters at `/opt/conda/envs/{rescore,deeplc}/bin/python`
   (`docker/config.dia.json`, `docker/config.diann-lib.json`). For a native install
   the portable equivalents are `env/mumdia-rescore.yml` (mokapot logreg path, no
   torch/DeepLC/MS2PIP) and `env/mumdia-deeplc.yml` (the DeepLC sidecars).
-  **DeepLC 4.5.0 is a floor, not merely the current release**: the 4.0.0a2
+  **DeepLC 4.6.1 is a floor, not merely the current release**: the 4.0.0a2
   multitask preview overfits per-run fine-tuning badly enough to invert RT-model
-  rankings (`docs/08_rt_im_train.md` section 4b), the multi-head calibration needs
-  4.4.0 and the default projection cache 4.5.0, so an older DeepLC changes results
-  and not only performance. The engine enforces it: `mumdia doctor` fails below
-  4.5.0 and the sidecar launch refuses an older DeepLC worker. Every version floor goes
+  rankings (`docs/08_rt_im_train.md` section 4b), the default projection cache
+  needs 4.5.0, and per-run calibration uses `LatentIRLSCalibration` added in
+  4.6.0, whose own default model was less accurate than the one 4.6.1 restored, so an
+  older DeepLC changes results and not only performance. The engine
+  enforces it: `mumdia doctor` fails below 4.6.1 and the sidecar launch refuses
+  an older DeepLC worker. Every version floor goes
   through one check: `Role::version_floor` names the distribution and the oldest release
   (`MIN_DEEPLC_VERSION` for DeepLC, `MIN_IM2DEEP_VERSION` 2.0.0 for IM2Deep, in
   `mumdia_core::constants`), discovery and `doctor` judge it with `python::judge_version`,

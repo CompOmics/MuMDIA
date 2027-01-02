@@ -1797,7 +1797,7 @@ PYEOF
 #     The stub stands in for `deeplc_finetune.py` under the same positional contract: it
 #     copies each `lib_in` to its `lib_out` (so every retention time is the library's own),
 #     writes the `<lib_out>.summary.json` the engine reads, and appends one JSON line per call
-#     to `MUMDIA_STUB_DEEPLC_LOG`. A `deeplc-4.5.0.dist-info` on `PYTHONPATH` answers the
+#     to `MUMDIA_STUB_DEEPLC_LOG`. A `deeplc-4.6.1.dist-info` on `PYTHONPATH` answers the
 #     engine's version check. What is asserted is the calls and the files, not retention
 #     times.
 echo "=== smoke: DeepLC branch selection with a stub worker"
@@ -1809,19 +1809,19 @@ mkdir -p "$stub"
 stub_env=$("$PY" - "$stub" <<'PYEOF'
 import json, os, sys
 root = os.path.abspath(sys.argv[1])
-site = os.path.join(root, "site", "deeplc-4.5.0.dist-info")
+site = os.path.join(root, "site", "deeplc-4.6.1.dist-info")
 scripts = os.path.join(root, "scripts")
 os.makedirs(site)
 os.makedirs(scripts)
 with open(os.path.join(site, "METADATA"), "w", encoding="utf-8") as fh:
-    fh.write("Metadata-Version: 2.1\nName: deeplc\nVersion: 4.5.0\n")
+    fh.write("Metadata-Version: 2.1\nName: deeplc\nVersion: 4.6.1\n")
 STUB = r'''"""Stand-in for deeplc_finetune.py in ci/smoke.sh (arm 5c). No DeepLC, no torch."""
 import json, os, shutil, sys
 import pyarrow.parquet as pq
 
 VALUED = {"--multihead", "--q-train", "--window-holdout-frac", "--threads",
           "--predict-threads", "--shards", "--projection-cache", "--bands", "--epochs",
-          "--patience", "--batch", "--seed"}
+          "--patience", "--batch", "--seed", "--calibration"}
 pos, opts, argv, i = [], {}, sys.argv[1:], 0
 while i < len(argv):
     a = argv[i]
@@ -1844,6 +1844,7 @@ mode = ("multihead" if "--multihead" in opts else
         "repredict" if "--no-finetune" in opts else "finetune")
 with open(os.environ["MUMDIA_STUB_DEEPLC_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"mode": mode, "bands": "--bands" in opts, "seed": seed,
+                         "calibration": opts.get("--calibration", "latent"),
                          "pairs": pairs,
                          "projection_cache": opts.get("--projection-cache"),
                          "projection_default": "--projection-cache-default" in opts}) + "\n")
@@ -2140,6 +2141,9 @@ for name, out in (("boot", stub / "boot/a"), ("boot_run", stub / "boot_run"),
         fail("%s: the seed-anchored fit wrote %r" % (name, c[0]["pairs"][0][1]))
     if not same(c[1]["seed"], out / "rt_bootstrap/search_anchors.parquet"):
         fail("%s: the refit read %r, not the search anchors" % (name, c[1]["seed"]))
+    if [x["calibration"] for x in c] != ["latent", "ridge"]:
+        fail("%s: calibrations %r, not latent on the seed and ridge on the search anchors"
+             % (name, [x["calibration"] for x in c]))
     if not same(c[1]["pairs"][0][0], c[0]["pairs"][0][0]):
         fail("%s: the refit re-predicted %r, not the base library" % (name, c[1]["pairs"][0][0]))
     if not same(c[1]["pairs"][0][1], out / LIB):

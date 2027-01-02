@@ -641,7 +641,7 @@ def _deeplc_version():
     return raw, tuple(parts + [0] * (3 - len(parts)))
 
 
-def _deeplc_or_skip(minimum=(4, 5, 0)):
+def _deeplc_or_skip(minimum=(4, 6, 1)):
     """Skip unless DeepLC >= `minimum` is installed for this interpreter."""
     raw, version = _deeplc_version()
     if version < minimum:
@@ -649,9 +649,9 @@ def _deeplc_or_skip(minimum=(4, 5, 0)):
 
 
 # The projection cache reads DeepLC's factored prediction matrix (`deeplc._factored`,
-# `_model_ops.supports_factored`), which DeepLC added in 4.5.0, the engine's floor since
-# 2026-09-28 and the version CI pins. Below it the worker warns and predicts as usual.
-PROJECTION_CACHE_DEEPLC = (4, 5, 0)
+# `_model_ops.supports_factored`), which DeepLC added in 4.5.0; 4.6.1 is the engine's floor
+# since 2026-12-29 (for `LatentIRLSCalibration`) and the version CI pins.
+PROJECTION_CACHE_DEEPLC = (4, 6, 1)
 
 
 def _write_shard_fixture(work, n_base=260):
@@ -740,7 +740,7 @@ def test_sharded_prediction_writes_the_column_one_process_writes(tmp_path, mode)
                 "retained_no_prediction", "unique_predicted"):
         assert s1[key] == s3[key], key
     expected_model = {"base": "the DeepLC base model", "finetune": "the fine-tuned model",
-                      "multihead": "the base model calibrated over 80 heads"}[mode]
+                      "multihead": "the base model calibrated with LatentIRLSCalibration"}[mode]
     assert s1["model"] == s3["model"] == expected_model
     assert s1["shards"]["used"] == 1
     assert s3["shards"]["used"] == 3 and s3["shards"]["threads_per_shard"] == 1
@@ -962,14 +962,14 @@ def test_a_damaged_projection_cache_entry_falls_back_and_is_set_aside(tmp_path):
 
 
 def test_a_deeplc_below_the_floor_is_refused_before_anything_runs(tmp_path):
-    """4.5.0 is the engine's floor since 2026-09-28 (`MIN_DEEPLC_VERSION`), and both
+    """4.6.1 is the engine's floor since 2026-12-29 (`MIN_DEEPLC_VERSION`), and both
     workers repeat it: an older DeepLC exits non-zero naming the floor, before any output
-    is written. This runs where an older DeepLC is installed (the 4.4.x environments that
-    predate the floor); CI pins 4.5.0 and skips it. The projection cache's own fallback,
-    for a later DeepLC that moves the private API it reads, is no longer reachable with a
-    released version and so has no test of its own."""
+    is written. This runs where an older DeepLC is installed (the 4.5.x and earlier
+    environments that predate the floor); CI pins 4.6.1 and skips it. The projection
+    cache's own fallback, for a later DeepLC that moves the private API it reads, is no
+    longer reachable with a released version and so has no test of its own."""
     raw, version = _deeplc_version()
-    if version >= (4, 5, 0):
+    if version >= (4, 6, 1):
         pytest.skip("DeepLC {} meets the floor".format(raw))
     if version < (4, 1, 1):
         pytest.skip("DeepLC {} does not import the workers' dependencies".format(raw))
@@ -979,7 +979,7 @@ def test_a_deeplc_below_the_floor_is_refused_before_anything_runs(tmp_path):
                                     str(out), "--no-finetune", "--threads", "1",
                                     env={"MUMDIA_DEEPLC_THREAD_CAP": "0"}, timeout=600)
     assert rc != 0, stdout
-    assert "older than the required 4.5.0" in (stdout + stderr), stdout + stderr
+    assert "older than the required 4.6.1" in (stdout + stderr), stdout + stderr
     assert not out.exists()
 
 
@@ -1610,7 +1610,7 @@ def test_damaged_projection_cache_and_inprocess_hit_without_deeplc(
 
     fake_deeplc = types.ModuleType("deeplc")
     fake_deeplc.__path__ = []
-    fake_deeplc.__version__ = "4.5.0-fake"
+    fake_deeplc.__version__ = "4.6.1-fake"
     fake_deeplc.predict = _fake_predict
     fake_model_ops = types.ModuleType("deeplc._model_ops")
     fake_model_ops.supports_factored = lambda model: True
@@ -2341,7 +2341,7 @@ def test_deeplc_worker_pins_env_and_interop_on_fake_deeplc(tmp_path, monkeypatch
     )
     fake_deeplc = types.ModuleType("deeplc")
     fake_deeplc.__path__ = []
-    fake_deeplc.__version__ = "4.5.0"
+    fake_deeplc.__version__ = "4.6.1"
     fake_deeplc.predict = lambda seqs, model=None: np.array(
         [[1.0, 3.0], [2.0, 6.0]][:len(seqs)], dtype=np.float64
     )
@@ -2381,3 +2381,103 @@ def test_deeplc_worker_pins_env_and_interop_on_fake_deeplc(tmp_path, monkeypatch
     worker.main()
     assert calls["threads"] == [2, 2]
     assert calls["interop"] == 2
+
+
+def test_fit_multihead_fits_the_requested_calibration_and_records_it(monkeypatch):
+    """`fit_multihead` fits `LatentIRLSCalibration`, or the ridge under `--calibration ridge`."""
+    import contextlib
+    import types
+
+    seen = {}
+
+    class LatentIRLSCalibration:
+        def __init__(self):
+            self.selected_model_head = 1692
+            self._head_idx = [1692]
+            self.n_distinct = 1234
+            self.is_fitted = True
+
+    class MultiHeadRidgeCalibration:
+        def __init__(self, n_heads, min_distinct):
+            self.n_heads, self.min_distinct = n_heads, min_distinct
+
+    def _fake_calibrate(psm_list_reference=None, calibration=None, model=None):
+        seen["ref"] = psm_list_reference
+        seen["calibration"] = calibration
+        seen["model"] = model
+        return calibration
+
+    fake_deeplc = types.ModuleType("deeplc")
+    fake_deeplc.__path__ = []
+    fake_deeplc.__version__ = "4.6.1"
+    fake_deeplc.calibrate = _fake_calibrate
+    fake_cal_mod = types.ModuleType("deeplc.calibration")
+    fake_cal_mod.LatentIRLSCalibration = LatentIRLSCalibration
+    fake_cal_mod.MultiHeadRidgeCalibration = MultiHeadRidgeCalibration
+    monkeypatch.setitem(sys.modules, "deeplc", fake_deeplc)
+    monkeypatch.setitem(sys.modules, "deeplc.calibration", fake_cal_mod)
+
+    ns = {
+        "time": __import__("time"),
+        "deeplc": fake_deeplc,
+        "quiet_deeplc_progress": contextlib.nullcontext,
+    }
+    exec(compile(_module_source(["fit_multihead", "multihead_record"]),
+                 "deeplc_finetune.py", "exec"), ns)  # noqa: S102
+
+    args = types.SimpleNamespace(multihead=80, calibration="latent")
+    cal = ns["fit_multihead"](args, ["a", "b", "c"], model="fake-model")
+    assert isinstance(cal, LatentIRLSCalibration)
+    assert seen["calibration"] is cal
+    assert seen["model"] == "fake-model"
+    assert seen["ref"] == ["a", "b", "c"]
+
+    rec = ns["multihead_record"](cal, 80, 3)
+    assert rec["calibration"] == "LatentIRLSCalibration"
+    assert rec["best_head"] == 1692
+    assert rec["heads"] == [1692]
+    assert rec["n_distinct"] == 1234
+    assert rec["ridge_alpha"] is None
+    assert rec["heads_requested"] == 80
+    assert rec["anchors"] == 3
+
+    args.calibration = "ridge"
+    cal = ns["fit_multihead"](args, ["a", "b", "c"], model="fake-model")
+    assert isinstance(cal, MultiHeadRidgeCalibration)
+    assert (cal.n_heads, cal.min_distinct) == (80, 10)
+    assert ns["multihead_record"](cal, 80, 3)["calibration"] == "MultiHeadRidgeCalibration"
+
+
+def test_forward_timer_keeps_one_start_time_per_thread():
+    """DeepLC 4.6.0 runs CPU batches in several threads at once. With one start time shared by
+    all of them, the first call to finish cleared it for the others, whose time was lost or
+    whose hook raised a TypeError that stopped the search."""
+    import contextlib
+    import threading
+    import time
+    import types
+
+    source = (SCRIPTS / "deeplc_finetune.py").read_text(encoding="utf-8")
+    node = next(n for n in ast.parse(source).body
+                if isinstance(n, ast.ClassDef) and n.name == "PredictTimers")
+    ns = {"contextlib": contextlib, "threading": threading, "time": time}
+    exec(ast.get_source_segment(source, node), ns)  # noqa: S102 - the worker's own source
+    timers = ns["PredictTimers"]()
+    overlap, errors = threading.Barrier(4), []
+
+    def forward():
+        try:
+            timers._pre_forward(None, ())
+            overlap.wait(timeout=30)   # every call has started before any ends
+            time.sleep(0.05)
+            timers._post_forward(None, (), types.SimpleNamespace())
+        except Exception as e:  # noqa: BLE001 - reported by the assertion below
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=forward) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert timers.forward >= 4 * 0.05
