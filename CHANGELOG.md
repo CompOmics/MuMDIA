@@ -292,6 +292,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   the ridge had the lower held-out 95th percentile error on 10 of 11 datasets; on seed
   anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
   `calibration` field of the library's `.summary.json` names the one that ran.
+- **Dependency updates (#515).** mimalloc 3.7.3, arrow and parquet 60.3.0, mzdata 0.72,
+  thiserror, tracing and tracing-subscriber in the engine; rusqlite 0.44, windows-sys 0.101,
+  tauri 2.13.1, ureq and zip in the desktop application. The licence notices and the SBOM are
+  regenerated. Supersedes Dependabot #506 to #512.
 
 ### Fixed
 
