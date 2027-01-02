@@ -8,7 +8,7 @@ edit it, and pass it with `--config`. Every field not mentioned keeps its defaul
 |---|---|---|
 | `examples/native.json` | nothing beyond the binary | Extended features, the DIA apex settings, and the native predictors and `native_tda` rescorer. Runs on a machine with no Python at all. It sets `predict_frag.allow_native_predictors`, because the engine otherwise refuses a FASTA search on the native predictors: they are for proving an installation, and find a fraction of what the other configurations find. |
 | `examples/fasta-sidecars.json` | MS2PIP, DeepLC, nn_torch | Digest a FASTA, predict fragment intensities with MS2PIP and retention time with DeepLC, rescore with `nn_torch`. One environment (`env/mumdia-deeplc.yml`) serves all three. |
-| `examples/diann-library.json` | DeepLC, PyTorch | Consume an imported DIA-NN library, re-predict its retention times once with the DeepLC base model (`rt_im_train.library_irt = auto`; DeepLC >= 4.5.0) and calibrate them per run, rescore with the PyTorch NN. This is the highest-sensitivity workflow measured so far (`docs/20_sensitivity_and_quantification_playbook.md`). |
+| `examples/diann-library.json` | DeepLC, PyTorch | Consume an imported DIA-NN library, re-predict its retention times once with the DeepLC base model (`rt_im_train.library_irt = auto`; DeepLC >= 4.6.1) and calibrate them per run, rescore with the PyTorch NN. This is the highest-sensitivity workflow measured so far (`docs/20_sensitivity_and_quantification_playbook.md`). |
 | `examples/fasta-peptdeep.json` | AlphaPeptDeep, DeepLC, PyTorch | The FASTA workflow with AlphaPeptDeep fragment intensities (`env/mumdia-peptdeep.yml`) in place of MS2PIP. |
 | `examples/diapasef.json` | AlphaPeptDeep, DeepLC, IM2Deep, PyTorch | diaPASEF (timsTOF `.d`, read natively): the FASTA workflow with AlphaPeptDeep at the timsTOF settings, IM2Deep 1/K0, the 1/K0 gate and features, retrace with the re-pick and the second pass; it uses the default quantification. On diaPASEF input `convert.tdf_ms1_denoise` is `false` by default (`v0.16.0+`), while `rt_im_train.anchor_x_filter`, `rescore.shadow_im_tolerance` (`0.03`), `rt_im_train.im_class_offset`, the diaPASEF gate, and `search_seed.rt_prior = soft` are active automatically. Keep its `rt_window_multiplier` of 1.0: the 1.5 of the Orbitrap examples costs peptides on diaPASEF (`docs/35_diapasef.md` section 9). |
 | `examples/ztscan.json` | DeepLC, PyTorch | SCIEX ZT Scan DIA: the imported-library workflow with the ZT Scan keys written out. A search of ZT Scan files resolves the same keys automatically; this file states them (`docs/37_ztscan.md`). |
@@ -45,10 +45,10 @@ image are at fixed locations.
 
 The environments themselves are specified under `env/`:
 `env/mumdia-rescore.yml` for the mokapot path, `env/mumdia-deeplc.yml` for the
-DeepLC and IM2Deep workers and `env/mumdia-peptdeep.yml` for AlphaPeptDeep. DeepLC must be 4.5.0 or newer: the 4.0.0a2 preview overfits
-per-run fine-tuning badly enough to invert retention-time model rankings, the
-multi-head calibration needs 4.4.0 and the default projection cache 4.5.0, so an
-older version changes results and not only speed. `doctor` fails on one.
+DeepLC and IM2Deep workers and `env/mumdia-peptdeep.yml` for AlphaPeptDeep. DeepLC must be 4.6.1 or newer: the 4.0.0a2 preview overfits
+per-run fine-tuning badly enough to invert retention-time model rankings, the default
+projection cache needs 4.5.0, and per-run calibration uses `LatentIRLSCalibration`
+added in 4.6.0, so an older version changes results and not only speed. `doctor` fails on one.
 
 ## Where the worker scripts have to be
 

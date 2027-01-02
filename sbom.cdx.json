@@ -235,10 +235,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow@60.2.0",
+      "bom-ref": "pkg:cargo/arrow@60.3.0",
       "name": "arrow",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow@60.3.0",
       "description": "Rust implementation of Apache Arrow",
       "licenses": [
         {
@@ -254,10 +254,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-arith@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-arith@60.3.0",
       "name": "arrow-arith",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-arith@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-arith@60.3.0",
       "description": "Arrow arithmetic kernels",
       "licenses": [
         {
@@ -273,14 +273,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-array@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-array@60.3.0",
       "name": "arrow-array",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-array@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-array@60.3.0",
       "description": "Array abstractions for Apache Arrow",
       "licenses": [
         {
-          "expression": "Apache-2.0 AND MIT"
+          "expression": "Apache-2.0"
         }
       ],
       "externalReferences": [
@@ -292,10 +292,29 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-buffer@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "name": "arrow-bit-utils",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "description": "Bit and byte manipulation primitives shared by Apache Arrow and Apache Parquet",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/apache/arrow-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/arrow-buffer@60.3.0",
       "name": "arrow-buffer",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-buffer@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-buffer@60.3.0",
       "description": "Buffer abstractions for Apache Arrow",
       "licenses": [
         {
@@ -311,10 +330,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-cast@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-cast@60.3.0",
       "name": "arrow-cast",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-cast@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-cast@60.3.0",
       "description": "Cast kernel and utilities for Apache Arrow",
       "licenses": [
         {
@@ -330,10 +349,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-cmp@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-cmp@60.3.0",
       "name": "arrow-cmp",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-cmp@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-cmp@60.3.0",
       "description": "Basic comparator/ordering building blocks for Apache Arrow, shared by crates that need slot-wise comparison without pulling in the full arrow-ord kernels",
       "licenses": [
         {
@@ -349,10 +368,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-csv@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-csv@60.3.0",
       "name": "arrow-csv",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-csv@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-csv@60.3.0",
       "description": "Support for parsing CSV format to and from the Arrow format",
       "licenses": [
         {
@@ -368,10 +387,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-data@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-data@60.3.0",
       "name": "arrow-data",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-data@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-data@60.3.0",
       "description": "Array data abstractions for Apache Arrow",
       "licenses": [
         {
@@ -387,10 +406,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-ipc@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-ipc@60.3.0",
       "name": "arrow-ipc",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-ipc@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-ipc@60.3.0",
       "description": "Support for the Arrow IPC format",
       "licenses": [
         {
@@ -406,10 +425,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-json@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-json@60.3.0",
       "name": "arrow-json",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-json@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-json@60.3.0",
       "description": "Support for parsing JSON format to and from the Arrow format",
       "licenses": [
         {
@@ -425,10 +444,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-ord@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-ord@60.3.0",
       "name": "arrow-ord",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-ord@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-ord@60.3.0",
       "description": "Ordering kernels for arrow arrays",
       "licenses": [
         {
@@ -444,10 +463,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-row@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-row@60.3.0",
       "name": "arrow-row",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-row@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-row@60.3.0",
       "description": "Arrow row format",
       "licenses": [
         {
@@ -463,10 +482,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-schema@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-schema@60.3.0",
       "name": "arrow-schema",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-schema@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-schema@60.3.0",
       "description": "Defines the logical types for arrow arrays",
       "licenses": [
         {
@@ -482,10 +501,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-select@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-select@60.3.0",
       "name": "arrow-select",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-select@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-select@60.3.0",
       "description": "Selection kernels for arrow arrays",
       "licenses": [
         {
@@ -501,10 +520,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-string@60.2.0",
+      "bom-ref": "pkg:cargo/arrow-string@60.3.0",
       "name": "arrow-string",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/arrow-string@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/arrow-string@60.3.0",
       "description": "String kernels for arrow arrays",
       "licenses": [
         {
@@ -1338,10 +1357,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/flatbuffers@25.12.19",
+      "bom-ref": "pkg:cargo/flatbuffers@26.12.11",
       "name": "flatbuffers",
-      "version": "25.12.19",
-      "purl": "pkg:cargo/flatbuffers@25.12.19",
+      "version": "26.12.11",
+      "purl": "pkg:cargo/flatbuffers@26.12.11",
       "description": "Official FlatBuffers Rust runtime library.",
       "licenses": [
         {
@@ -2077,11 +2096,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/libmimalloc-sys@0.1.49",
+      "bom-ref": "pkg:cargo/libmimalloc-sys@3.7.3",
       "name": "libmimalloc-sys",
-      "version": "0.1.49",
-      "purl": "pkg:cargo/libmimalloc-sys@0.1.49",
-      "description": "Sys crate wrapping the mimalloc allocator",
+      "version": "3.7.3",
+      "purl": "pkg:cargo/libmimalloc-sys@3.7.3",
+      "description": "Raw bindings to the mimalloc memory allocator (builds and links the C library)",
       "licenses": [
         {
           "expression": "MIT"
@@ -2090,7 +2109,7 @@
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys"
+          "url": "https://github.com/microsoft/mimalloc"
         }
       ]
     },
@@ -2191,11 +2210,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mimalloc@0.1.52",
+      "bom-ref": "pkg:cargo/mimalloc@3.7.3",
       "name": "mimalloc",
-      "version": "0.1.52",
-      "purl": "pkg:cargo/mimalloc@0.1.52",
-      "description": "Performance and security oriented drop-in allocator",
+      "version": "3.7.3",
+      "purl": "pkg:cargo/mimalloc@3.7.3",
+      "description": "Rust bindings and global allocator for the mimalloc memory allocator",
       "licenses": [
         {
           "expression": "MIT"
@@ -2204,7 +2223,7 @@
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/purpleprotocol/mimalloc_rust"
+          "url": "https://github.com/microsoft/mimalloc"
         }
       ]
     },
@@ -2286,10 +2305,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata@0.69.1",
+      "bom-ref": "pkg:cargo/mzdata@0.72.0",
       "name": "mzdata",
-      "version": "0.69.1",
-      "purl": "pkg:cargo/mzdata@0.69.1",
+      "version": "0.72.0",
+      "purl": "pkg:cargo/mzdata@0.72.0",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2305,10 +2324,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-bindata@0.69.1",
+      "bom-ref": "pkg:cargo/mzdata-bindata@0.72.0",
       "name": "mzdata-bindata",
-      "version": "0.69.1",
-      "purl": "pkg:cargo/mzdata-bindata@0.69.1",
+      "version": "0.72.0",
+      "purl": "pkg:cargo/mzdata-bindata@0.72.0",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2324,10 +2343,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-meta@0.69.1",
+      "bom-ref": "pkg:cargo/mzdata-meta@0.72.0",
       "name": "mzdata-meta",
-      "version": "0.69.1",
-      "purl": "pkg:cargo/mzdata-meta@0.69.1",
+      "version": "0.72.0",
+      "purl": "pkg:cargo/mzdata-meta@0.72.0",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2343,10 +2362,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-param@0.69.1",
+      "bom-ref": "pkg:cargo/mzdata-param@0.72.0",
       "name": "mzdata-param",
-      "version": "0.69.1",
-      "purl": "pkg:cargo/mzdata-param@0.69.1",
+      "version": "0.72.0",
+      "purl": "pkg:cargo/mzdata-param@0.72.0",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2362,10 +2381,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-spectrum@0.69.1",
+      "bom-ref": "pkg:cargo/mzdata-spectrum@0.72.0",
       "name": "mzdata-spectrum",
-      "version": "0.69.1",
-      "purl": "pkg:cargo/mzdata-spectrum@0.69.1",
+      "version": "0.72.0",
+      "purl": "pkg:cargo/mzdata-spectrum@0.72.0",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2552,10 +2571,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/parquet@60.2.0",
+      "bom-ref": "pkg:cargo/parquet@60.3.0",
       "name": "parquet",
-      "version": "60.2.0",
-      "purl": "pkg:cargo/parquet@60.2.0",
+      "version": "60.3.0",
+      "purl": "pkg:cargo/parquet@60.3.0",
       "description": "Apache Parquet implementation in Rust",
       "licenses": [
         {
@@ -3401,10 +3420,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/thiserror@2.0.21",
+      "bom-ref": "pkg:cargo/thiserror@2.0.30",
       "name": "thiserror",
-      "version": "2.0.21",
-      "purl": "pkg:cargo/thiserror@2.0.21",
+      "version": "2.0.30",
+      "purl": "pkg:cargo/thiserror@2.0.30",
       "description": "derive(Error)",
       "licenses": [
         {
@@ -3439,10 +3458,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/thiserror-impl@2.0.21",
+      "bom-ref": "pkg:cargo/thiserror-impl@2.0.30",
       "name": "thiserror-impl",
-      "version": "2.0.21",
-      "purl": "pkg:cargo/thiserror-impl@2.0.21",
+      "version": "2.0.30",
+      "purl": "pkg:cargo/thiserror-impl@2.0.30",
       "description": "Implementation detail of the `thiserror` crate",
       "licenses": [
         {
@@ -3645,10 +3664,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/tracing@0.1.44",
+      "bom-ref": "pkg:cargo/tracing@0.1.45",
       "name": "tracing",
-      "version": "0.1.44",
-      "purl": "pkg:cargo/tracing@0.1.44",
+      "version": "0.1.45",
+      "purl": "pkg:cargo/tracing@0.1.45",
       "description": "Application-level tracing for Rust.",
       "licenses": [
         {
@@ -3668,10 +3687,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/tracing-attributes@0.1.31",
+      "bom-ref": "pkg:cargo/tracing-attributes@0.1.32",
       "name": "tracing-attributes",
-      "version": "0.1.31",
-      "purl": "pkg:cargo/tracing-attributes@0.1.31",
+      "version": "0.1.32",
+      "purl": "pkg:cargo/tracing-attributes@0.1.32",
       "description": "Procedural macro attributes for automatically instrumenting functions.",
       "licenses": [
         {
@@ -3737,10 +3756,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/tracing-subscriber@0.3.23",
+      "bom-ref": "pkg:cargo/tracing-subscriber@0.3.24",
       "name": "tracing-subscriber",
-      "version": "0.3.23",
-      "purl": "pkg:cargo/tracing-subscriber@0.3.23",
+      "version": "0.3.24",
+      "purl": "pkg:cargo/tracing-subscriber@0.3.24",
       "description": "Utilities for implementing and composing `tracing` subscribers.",
       "licenses": [
         {
@@ -4456,23 +4475,23 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/arrow-arith@60.2.0",
+      "ref": "pkg:cargo/arrow-arith@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-array@60.2.0",
+      "ref": "pkg:cargo/arrow-array@60.3.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/hashbrown@0.17.1",
@@ -4482,8 +4501,13 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-buffer@60.2.0",
+      "ref": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/arrow-buffer@60.3.0",
       "dependsOn": [
+        "pkg:cargo/arrow-bit-utils@60.3.0",
         "pkg:cargo/bytes@1.12.1",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/num-bigint@0.5.1",
@@ -4491,14 +4515,14 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-cast@60.2.0",
+      "ref": "pkg:cargo/arrow-cast@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-ord@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-ord@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
         "pkg:cargo/atoi@3.1.1",
         "pkg:cargo/base64@0.23.1",
         "pkg:cargo/chrono@0.4.45",
@@ -4510,19 +4534,19 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-cmp@60.2.0",
+      "ref": "pkg:cargo/arrow-cmp@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0"
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-csv@60.2.0",
+      "ref": "pkg:cargo/arrow-csv@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-cast@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-cast@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/csv-core@0.1.13",
         "pkg:cargo/csv@1.4.0",
@@ -4530,35 +4554,35 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-data@60.2.0",
+      "ref": "pkg:cargo/arrow-data@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/num-integer@0.1.46",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-ipc@60.2.0",
+      "ref": "pkg:cargo/arrow-ipc@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
-        "pkg:cargo/flatbuffers@25.12.19"
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
+        "pkg:cargo/flatbuffers@26.12.11"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-json@60.2.0",
+      "ref": "pkg:cargo/arrow-json@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-cast@60.2.0",
-        "pkg:cargo/arrow-ord@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-cast@60.3.0",
+        "pkg:cargo/arrow-ord@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/indexmap@2.14.0",
@@ -4573,50 +4597,50 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-ord@60.2.0",
+      "ref": "pkg:cargo/arrow-ord@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-cmp@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0"
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-cmp@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-row@60.2.0",
+      "ref": "pkg:cargo/arrow-row@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/half@2.7.1"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-schema@60.2.0",
+      "ref": "pkg:cargo/arrow-schema@60.3.0",
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/arrow-select@60.2.0",
+      "ref": "pkg:cargo/arrow-select@60.3.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-cmp@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-cmp@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-string@60.2.0",
+      "ref": "pkg:cargo/arrow-string@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
         "pkg:cargo/memchr@2.8.2",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/regex-syntax@0.8.11",
@@ -4624,21 +4648,21 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow@60.2.0",
+      "ref": "pkg:cargo/arrow@60.3.0",
       "dependsOn": [
-        "pkg:cargo/arrow-arith@60.2.0",
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-cast@60.2.0",
-        "pkg:cargo/arrow-csv@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-ipc@60.2.0",
-        "pkg:cargo/arrow-json@60.2.0",
-        "pkg:cargo/arrow-ord@60.2.0",
-        "pkg:cargo/arrow-row@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
-        "pkg:cargo/arrow-string@60.2.0"
+        "pkg:cargo/arrow-arith@60.3.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-cast@60.3.0",
+        "pkg:cargo/arrow-csv@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-ipc@60.3.0",
+        "pkg:cargo/arrow-json@60.3.0",
+        "pkg:cargo/arrow-ord@60.3.0",
+        "pkg:cargo/arrow-row@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
+        "pkg:cargo/arrow-string@60.3.0"
       ]
     },
     {
@@ -4883,7 +4907,7 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/flatbuffers@25.12.19",
+      "ref": "pkg:cargo/flatbuffers@26.12.11",
       "dependsOn": [
         "pkg:cargo/bitflags@2.13.0",
         "pkg:cargo/rustc_version@0.4.1"
@@ -5123,9 +5147,10 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/libmimalloc-sys@0.1.49",
+      "ref": "pkg:cargo/libmimalloc-sys@3.7.3",
       "dependsOn": [
-        "pkg:cargo/cc@1.2.65"
+        "pkg:cargo/cc@1.2.65",
+        "pkg:cargo/rustversion@1.0.22"
       ]
     },
     {
@@ -5158,9 +5183,10 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/mimalloc@0.1.52",
+      "ref": "pkg:cargo/mimalloc@3.7.3",
       "dependsOn": [
-        "pkg:cargo/libmimalloc-sys@0.1.49"
+        "pkg:cargo/libmimalloc-sys@3.7.3",
+        "pkg:cargo/rustversion@1.0.22"
       ]
     },
     {
@@ -5175,23 +5201,23 @@
       "dependsOn": [
         "pkg:cargo/serde@1.0.230",
         "pkg:cargo/serde_json@1.0.157",
-        "pkg:cargo/thiserror@2.0.21",
-        "pkg:cargo/tracing@0.1.44"
+        "pkg:cargo/thiserror@2.0.30",
+        "pkg:cargo/tracing@0.1.45"
       ]
     },
     {
       "ref": "pkg:cargo/mumdia-io@0.24.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
-        "pkg:cargo/arrow@60.2.0",
+        "pkg:cargo/arrow@60.3.0",
         "pkg:cargo/blake3@1.8.7",
         "pkg:cargo/mumdia-core@0.24.0",
-        "pkg:cargo/parquet@60.2.0",
+        "pkg:cargo/parquet@60.3.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/serde@1.0.230",
         "pkg:cargo/serde_json@1.0.157",
-        "pkg:cargo/tracing-subscriber@0.3.23",
-        "pkg:cargo/tracing@0.1.44"
+        "pkg:cargo/tracing-subscriber@0.3.24",
+        "pkg:cargo/tracing@0.1.45"
       ]
     },
     {
@@ -5202,75 +5228,75 @@
       "ref": "pkg:cargo/mumdia@0.24.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
-        "pkg:cargo/arrow@60.2.0",
+        "pkg:cargo/arrow@60.3.0",
         "pkg:cargo/blake3@1.8.7",
         "pkg:cargo/clap@4.6.10",
-        "pkg:cargo/mimalloc@0.1.52",
+        "pkg:cargo/mimalloc@3.7.3",
         "pkg:cargo/mumdia-core@0.24.0",
         "pkg:cargo/mumdia-io@0.24.0",
-        "pkg:cargo/mzdata-bindata@0.69.1",
-        "pkg:cargo/mzdata@0.69.1",
-        "pkg:cargo/parquet@60.2.0",
+        "pkg:cargo/mzdata-bindata@0.72.0",
+        "pkg:cargo/mzdata@0.72.0",
+        "pkg:cargo/parquet@60.3.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/serde@1.0.230",
         "pkg:cargo/serde_json@1.0.157",
-        "pkg:cargo/thiserror@2.0.21",
+        "pkg:cargo/thiserror@2.0.30",
         "pkg:cargo/timsrust@0.4.2",
-        "pkg:cargo/tracing-subscriber@0.3.23",
-        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/tracing-subscriber@0.3.24",
+        "pkg:cargo/tracing@0.1.45",
         "pkg:cargo/winsafe@0.0.29"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-bindata@0.69.1",
+      "ref": "pkg:cargo/mzdata-bindata@0.72.0",
       "dependsOn": [
         "pkg:cargo/base64-simd@0.8.0",
         "pkg:cargo/bytemuck@1.25.0",
         "pkg:cargo/flate2@1.1.9",
         "pkg:cargo/identity-hash@0.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-param@0.69.1",
+        "pkg:cargo/mzdata-param@0.72.0",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
-        "pkg:cargo/thiserror@2.0.21"
+        "pkg:cargo/thiserror@2.0.30"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-meta@0.69.1",
+      "ref": "pkg:cargo/mzdata-meta@0.72.0",
       "dependsOn": [
         "pkg:cargo/bitflags@2.13.0",
         "pkg:cargo/jiff@1.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.69.1",
-        "pkg:cargo/mzdata-param@0.69.1",
+        "pkg:cargo/mzdata-bindata@0.72.0",
+        "pkg:cargo/mzdata-param@0.72.0",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/regex@1.12.4",
-        "pkg:cargo/thiserror@2.0.21"
+        "pkg:cargo/thiserror@2.0.30"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-param@0.69.1",
+      "ref": "pkg:cargo/mzdata-param@0.72.0",
       "dependsOn": [
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/thiserror@2.0.21"
+        "pkg:cargo/thiserror@2.0.30"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-spectrum@0.69.1",
+      "ref": "pkg:cargo/mzdata-spectrum@0.72.0",
       "dependsOn": [
         "pkg:cargo/identity-hash@0.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.69.1",
-        "pkg:cargo/mzdata-meta@0.69.1",
-        "pkg:cargo/mzdata-param@0.69.1",
+        "pkg:cargo/mzdata-bindata@0.72.0",
+        "pkg:cargo/mzdata-meta@0.72.0",
+        "pkg:cargo/mzdata-param@0.72.0",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
-        "pkg:cargo/thiserror@2.0.21"
+        "pkg:cargo/thiserror@2.0.30"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata@0.69.1",
+      "ref": "pkg:cargo/mzdata@0.72.0",
       "dependsOn": [
         "pkg:cargo/base64-simd@0.8.0",
         "pkg:cargo/bitflags@2.13.0",
@@ -5282,17 +5308,17 @@
         "pkg:cargo/indexmap@2.14.0",
         "pkg:cargo/jiff@1.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.69.1",
-        "pkg:cargo/mzdata-meta@0.69.1",
-        "pkg:cargo/mzdata-param@0.69.1",
-        "pkg:cargo/mzdata-spectrum@0.69.1",
+        "pkg:cargo/mzdata-bindata@0.72.0",
+        "pkg:cargo/mzdata-meta@0.72.0",
+        "pkg:cargo/mzdata-param@0.72.0",
+        "pkg:cargo/mzdata-spectrum@0.72.0",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/phf@0.14.0",
         "pkg:cargo/quick-xml@0.41.0",
         "pkg:cargo/regex@1.12.4",
         "pkg:cargo/sha1@0.11.0",
-        "pkg:cargo/thiserror@2.0.21"
+        "pkg:cargo/thiserror@2.0.30"
       ]
     },
     {
@@ -5346,18 +5372,18 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/parquet@60.2.0",
+      "ref": "pkg:cargo/parquet@60.3.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-array@60.2.0",
-        "pkg:cargo/arrow-buffer@60.2.0",
-        "pkg:cargo/arrow-data@60.2.0",
-        "pkg:cargo/arrow-ipc@60.2.0",
-        "pkg:cargo/arrow-schema@60.2.0",
-        "pkg:cargo/arrow-select@60.2.0",
+        "pkg:cargo/arrow-array@60.3.0",
+        "pkg:cargo/arrow-bit-utils@60.3.0",
+        "pkg:cargo/arrow-buffer@60.3.0",
+        "pkg:cargo/arrow-data@60.3.0",
+        "pkg:cargo/arrow-ipc@60.3.0",
+        "pkg:cargo/arrow-schema@60.3.0",
+        "pkg:cargo/arrow-select@60.3.0",
         "pkg:cargo/base64@0.23.1",
         "pkg:cargo/bytes@1.12.1",
-        "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/hashbrown@0.17.1",
         "pkg:cargo/num-bigint@0.5.1",
@@ -5622,11 +5648,12 @@
       ]
     },
     {
-      "ref": "pkg:cargo/thiserror-impl@2.0.21",
+      "ref": "pkg:cargo/thiserror-impl@2.0.30",
       "dependsOn": [
         "pkg:cargo/proc-macro2@1.0.107",
         "pkg:cargo/quote@1.0.47",
-        "pkg:cargo/syn@3.0.10"
+        "pkg:cargo/syn@3.0.10",
+        "pkg:cargo/unicode-ident@1.0.24"
       ]
     },
     {
@@ -5636,9 +5663,9 @@
       ]
     },
     {
-      "ref": "pkg:cargo/thiserror@2.0.21",
+      "ref": "pkg:cargo/thiserror@2.0.30",
       "dependsOn": [
-        "pkg:cargo/thiserror-impl@2.0.21"
+        "pkg:cargo/thiserror-impl@2.0.30"
       ]
     },
     {
@@ -5665,11 +5692,11 @@
       ]
     },
     {
-      "ref": "pkg:cargo/tracing-attributes@0.1.31",
+      "ref": "pkg:cargo/tracing-attributes@0.1.32",
       "dependsOn": [
         "pkg:cargo/proc-macro2@1.0.107",
         "pkg:cargo/quote@1.0.47",
-        "pkg:cargo/syn@2.0.118"
+        "pkg:cargo/syn@3.0.10"
       ]
     },
     {
@@ -5688,7 +5715,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/tracing-subscriber@0.3.23",
+      "ref": "pkg:cargo/tracing-subscriber@0.3.24",
       "dependsOn": [
         "pkg:cargo/matchers@0.2.0",
         "pkg:cargo/nu-ansi-term@0.50.3",
@@ -5699,14 +5726,14 @@
         "pkg:cargo/thread_local@1.1.9",
         "pkg:cargo/tracing-core@0.1.36",
         "pkg:cargo/tracing-log@0.2.0",
-        "pkg:cargo/tracing@0.1.44"
+        "pkg:cargo/tracing@0.1.45"
       ]
     },
     {
-      "ref": "pkg:cargo/tracing@0.1.44",
+      "ref": "pkg:cargo/tracing@0.1.45",
       "dependsOn": [
         "pkg:cargo/pin-project-lite@0.2.19",
-        "pkg:cargo/tracing-attributes@0.1.31",
+        "pkg:cargo/tracing-attributes@0.1.32",
         "pkg:cargo/tracing-core@0.1.36"
       ]
     },

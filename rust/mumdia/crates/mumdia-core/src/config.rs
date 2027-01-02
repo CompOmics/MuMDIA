@@ -2033,10 +2033,13 @@ pub struct RtImTrainConfig {
     /// axis but cannot reorder two peptides: whatever elution order that one setup
     /// produces survives into the calibrated result. Different chromatography reorders
     /// peptides, which is what the multitask model exists to represent, so the ordering is
-    /// the part the curve cannot repair. `MultiHeadRidgeCalibration` ranks every head
-    /// against this run's anchors, spline-calibrates the best ones and ridge-combines
-    /// them. It never fits more head weights than half the reference, so a small anchor
-    /// set degrades to fewer heads rather than overfitting.
+    /// the part the curve cannot repair. On seed anchors the worker fits DeepLC 4.6.0's
+    /// `LatentIRLSCalibration` directly over the shared 64-dimensional trunk projection
+    /// anchored on the best-correlating pretrained setup under an absolute-error (IRLS)
+    /// loss with a GCV-selected ridge penalty, which tolerates misidentified anchors; any
+    /// positive `N` enables it. On the anchors of a bootstrap search
+    /// (`multihead_anchors`), which hold few misidentifications, it fits
+    /// `MultiHeadRidgeCalibration` over `N` spline-calibrated heads.
     ///
     /// Measured on two acquisitions, six pooled runs each, at an unchanged empirical decoy
     /// fraction of 0.0100 in every arm (`docs/08_rt_im_train.md` section 4d): AIF +4.8%
@@ -2315,8 +2318,8 @@ pub struct RtImTrainConfig {
     /// library 5:14, 5:42 and 2:33. In one process the miss had taken 6:28 and 11:29.
     /// Base model only: a fine-tune has no factored head and ignores it.
     ///
-    /// Needs DeepLC 4.5.0 or newer, which added the factored prediction matrix it reads, and
-    /// 4.5.0 is the engine's floor since 2026-09-28. A later release that moves that private
+    /// Needs DeepLC 4.5.0 or newer, which added the factored prediction matrix it reads (the
+    /// engine's floor is 4.6.1 since 2026-12-29). A later release that moves that private
     /// API makes the worker record why in the summary, write nothing and predict exactly as
     /// without it; it warns only when the directory was named explicitly, since `"auto"`
     /// asks for the cache wherever it is available.

@@ -11,7 +11,7 @@ its own default, under the same cap.
 Input parquet columns:  id (uint32), peptidoform (ProForma string)
 Output parquet columns: id (uint32), predicted_rt (float)
 
-Run with an env that has DeepLC 4.5.0 or newer (the engine's floor). Uses the
+Run with an env that has DeepLC 4.6.1 or newer (the engine's floor). Uses the
 default multitask model, uncalibrated (the per-run LOESS calibration in
 rt-im-train maps these predictions onto observed RT).
 """

@@ -436,6 +436,7 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
             seed,
             &seed_lib,
             mh_heads,
+            false,
             plan.q_train,
             cfg.rt_im_train.window_holdout_frac,
             threads,

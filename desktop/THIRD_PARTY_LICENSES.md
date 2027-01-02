@@ -10,7 +10,7 @@ installers bundle beside it has its own list, `THIRD_PARTY_LICENSES.md`.
 
 ## Obligations
 
-445 third-party crates. Every one declares an SPDX expression; none is
+425 third-party crates. Every one declares an SPDX expression; none is
 unspecified.
 
 The following copyleft identifiers appear, in each case as one arm of a
@@ -38,18 +38,18 @@ Licence identifiers by crate count:
 
 | SPDX identifier | crates |
 |---|---|
-| `MIT` | 406 |
-| `Apache-2.0` | 295 |
-| `Zlib` | 25 |
+| `MIT` | 386 |
+| `Apache-2.0` | 285 |
+| `Zlib` | 22 |
 | `Unicode-3.0` | 19 |
-| `Unlicense` | 11 |
-| `BSD-3-Clause` | 7 |
-| `ISC` | 5 |
+| `ISC` | 11 |
+| `BSD-3-Clause` | 8 |
+| `Unlicense` | 6 |
 | `MPL-2.0` | 5 |
 | `Apache-2.0 WITH LLVM-exception` | 4 |
+| `MIT-0` | 3 |
 | `CC0-1.0` | 2 |
 | `LGPL-2.1-or-later` | 2 |
-| `MIT-0` | 2 |
 | `0BSD` | 1 |
 | `CDLA-Permissive-2.0` | 1 |
 
@@ -61,27 +61,25 @@ Licence identifiers by crate count:
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/aho-corasick](https://github.com/BurntSushi/aho-corasick) |
 | `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause | - | [https://github.com/dropbox/rust-alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) |
 | `alloc-stdlib` | 0.3.0 | BSD-3-Clause | - | [https://github.com/dropbox/rust-alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) |
-| `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/nical/android_system_properties](https://github.com/nical/android_system_properties) |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/anyhow](https://github.com/dtolnay/anyhow) |
 | `async-channel` | 2.5.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/smol-rs/async-channel](https://github.com/smol-rs/async-channel) |
 | `atk` | 0.19.0 | MIT | - | [https://github.com/gtk-rs/gtk3-rs](https://github.com/gtk-rs/gtk3-rs) |
 | `atk-sys` | 0.19.0 | MIT | - | [https://github.com/gtk-rs/gtk3-rs](https://github.com/gtk-rs/gtk3-rs) |
 | `atomic-waker` | 1.1.2 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/smol-rs/atomic-waker](https://github.com/smol-rs/atomic-waker) |
 | `autocfg` | 1.5.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/cuviper/autocfg](https://github.com/cuviper/autocfg) |
+| `aws-lc-rs` | 1.20.0 | ISC AND (Apache-2.0 OR ISC) | `Apache-2.0` | [https://github.com/aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) |
+| `aws-lc-sys` | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | `Apache-2.0` | [https://github.com/aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) |
 | `base64` | 0.21.7 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `base64` | 0.22.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `base64` | 0.23.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `bit-set` | 0.11.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |
 | `bit-vec` | 0.10.2 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |
-| `bitflags` | 1.3.2 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/bitflags/bitflags](https://github.com/bitflags/bitflags) |
 | `bitflags` | 2.13.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/bitflags/bitflags](https://github.com/bitflags/bitflags) |
 | `block-buffer` | 0.12.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `block2` | 0.6.2 | MIT | - | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | `brotli` | 9.0.0 | BSD-3-Clause AND MIT | - | [https://github.com/dropbox/rust-brotli](https://github.com/dropbox/rust-brotli) |
 | `brotli-decompressor` | 6.0.1 | BSD-3-Clause/MIT | `MIT` | [https://github.com/dropbox/rust-brotli-decompressor](https://github.com/dropbox/rust-brotli-decompressor) |
-| `bs58` | 0.5.1 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/Nullus157/bs58-rs](https://github.com/Nullus157/bs58-rs) |
 | `bumpalo` | 3.20.3 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/fitzgen/bumpalo](https://github.com/fitzgen/bumpalo) |
-| `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/Lokathor/bytemuck](https://github.com/Lokathor/bytemuck) |
 | `byteorder` | 1.5.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/byteorder](https://github.com/BurntSushi/byteorder) |
 | `bytes` | 1.12.1 | MIT | - | [https://github.com/tokio-rs/bytes](https://github.com/tokio-rs/bytes) |
 | `cairo-rs` | 0.22.11 | MIT | - | [https://github.com/gtk-rs/gtk-rs-core](https://github.com/gtk-rs/gtk-rs-core) |
@@ -96,7 +94,7 @@ Licence identifiers by crate count:
 | `cfg-expr` | 0.20.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/EmbarkStudios/cfg-expr](https://github.com/EmbarkStudios/cfg-expr) |
 | `cfg-if` | 1.0.4 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cfg-if](https://github.com/rust-lang/cfg-if) |
 | `cfg_aliases` | 0.2.2 | MIT | - | [https://github.com/katharostech/cfg_aliases](https://github.com/katharostech/cfg_aliases) |
-| `chrono` | 0.4.45 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/chronotope/chrono](https://github.com/chronotope/chrono) |
+| `cmake` | 0.1.58 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cmake-rs](https://github.com/rust-lang/cmake-rs) |
 | `combine` | 4.6.8 | MIT | - | [https://github.com/Marwes/combine](https://github.com/Marwes/combine) |
 | `concurrent-queue` | 2.5.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/smol-rs/concurrent-queue](https://github.com/smol-rs/concurrent-queue) |
 | `const-oid` | 0.10.2 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
@@ -118,9 +116,6 @@ Licence identifiers by crate count:
 | `darling_core` | 0.23.0 | MIT | - | [https://github.com/TedDriggs/darling](https://github.com/TedDriggs/darling) |
 | `darling_macro` | 0.23.0 | MIT | - | [https://github.com/TedDriggs/darling](https://github.com/TedDriggs/darling) |
 | `dbus` | 0.9.12 | Apache-2.0/MIT | `Apache-2.0` | [https://github.com/diwic/dbus-rs](https://github.com/diwic/dbus-rs) |
-| `defmt` | 1.1.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/knurling-rs/defmt](https://github.com/knurling-rs/defmt) |
-| `defmt-macros` | 1.1.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/knurling-rs/defmt](https://github.com/knurling-rs/defmt) |
-| `defmt-parser` | 1.0.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/knurling-rs/defmt](https://github.com/knurling-rs/defmt) |
 | `deranged` | 0.5.8 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jhpratt/deranged](https://github.com/jhpratt/deranged) |
 | `derive_more` | 2.1.1 | MIT | - | [https://github.com/JelteF/derive_more](https://github.com/JelteF/derive_more) |
 | `derive_more-impl` | 2.1.1 | MIT | - | [https://github.com/JelteF/derive_more](https://github.com/JelteF/derive_more) |
@@ -188,7 +183,6 @@ Licence identifiers by crate count:
 | `hashbrown` | 0.17.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
 | `hashlink` | 0.12.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/djc/hashlink](https://github.com/djc/hashlink) |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/withoutboats/heck](https://github.com/withoutboats/heck) |
-| `hex` | 0.4.3 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/KokaKiwi/rust-hex](https://github.com/KokaKiwi/rust-hex) |
 | `html5ever` | 0.40.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/servo/html5ever](https://github.com/servo/html5ever) |
 | `http` | 1.5.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/hyperium/http](https://github.com/hyperium/http) |
 | `http-body` | 1.1.0 | MIT | - | [https://github.com/hyperium/http-body](https://github.com/hyperium/http-body) |
@@ -197,8 +191,6 @@ Licence identifiers by crate count:
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/RustCrypto/hybrid-array](https://github.com/RustCrypto/hybrid-array) |
 | `hyper` | 1.11.1 | MIT | - | [https://github.com/hyperium/hyper](https://github.com/hyperium/hyper) |
 | `hyper-util` | 0.1.20 | MIT | - | [https://github.com/hyperium/hyper-util](https://github.com/hyperium/hyper-util) |
-| `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/strawlab/iana-time-zone](https://github.com/strawlab/iana-time-zone) |
-| `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/strawlab/iana-time-zone](https://github.com/strawlab/iana-time-zone) |
 | `ico` | 0.6.0 | MIT | - | [https://github.com/mdsteele/rust-ico](https://github.com/mdsteele/rust-ico) |
 | `icu_collections` | 2.3.0 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `icu_locale_core` | 2.3.0 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
@@ -217,15 +209,11 @@ Licence identifiers by crate count:
 | `itoa` | 1.0.18 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/itoa](https://github.com/dtolnay/itoa) |
 | `javascriptcore-rs` | 2.1.0 | MIT | - | [https://github.com/tauri-apps/javascriptcore-rs](https://github.com/tauri-apps/javascriptcore-rs) |
 | `javascriptcore-rs-sys` | 2.1.0 | MIT | - | [https://github.com/tauri-apps/javascriptcore-rs](https://github.com/tauri-apps/javascriptcore-rs) |
-| `jiff` | 0.2.35 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
-| `jiff-core` | 0.1.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
-| `jiff-static` | 0.2.35 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
-| `jiff-tzdb` | 0.1.8 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
-| `jiff-tzdb-platform` | 0.1.3 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
 | `jni` | 0.21.1 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/jni-rs/jni-rs](https://github.com/jni-rs/jni-rs) |
 | `jni-sys` | 0.3.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys` | 0.4.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys-macros` | 0.4.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
+| `jobserver` | 0.1.36 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/jobserver-rs](https://github.com/rust-lang/jobserver-rs) |
 | `js-sys` | 0.3.104 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys) |
 | `json-patch` | 5.0.0 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/idubrov/json-patch](https://github.com/idubrov/json-patch) |
 | `jsonptr` | 0.8.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/chanced/jsonptr](https://github.com/chanced/jsonptr) |
@@ -236,7 +224,7 @@ Licence identifiers by crate count:
 | `libdbus-sys` | 0.2.7 | Apache-2.0/MIT | `Apache-2.0` | [https://github.com/diwic/dbus-rs](https://github.com/diwic/dbus-rs) |
 | `libloading` | 0.9.1 | ISC | - | [https://github.com/nagisa/rust_libloading/](https://github.com/nagisa/rust_libloading/) |
 | `libredox` | 0.1.21 | MIT | - | [https://gitlab.redox-os.org/redox-os/libredox.git](https://gitlab.redox-os.org/redox-os/libredox.git) |
-| `libsqlite3-sys` | 0.40.0 | MIT | - | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
+| `libsqlite3-sys` | 0.41.0 | MIT | - | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
 | `litemap` | 0.8.3 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
 | `log` | 0.4.34 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
@@ -254,7 +242,6 @@ Licence identifiers by crate count:
 | `new_debug_unreachable` | 1.0.6 | MIT | - | [https://github.com/mbrubeck/rust-debug-unreachable](https://github.com/mbrubeck/rust-debug-unreachable) |
 | `nix` | 0.31.3 | MIT | - | [https://github.com/nix-rust/nix](https://github.com/nix-rust/nix) |
 | `num-conv` | 0.2.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jhpratt/num-conv](https://github.com/jhpratt/num-conv) |
-| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-num/num-traits](https://github.com/rust-num/num-traits) |
 | `num_enum` | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/illicitonion/num_enum](https://github.com/illicitonion/num_enum) |
 | `num_enum_derive` | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/illicitonion/num_enum](https://github.com/illicitonion/num_enum) |
 | `objc2` | 0.6.4 | MIT | - | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
@@ -292,8 +279,6 @@ Licence identifiers by crate count:
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/pkg-config-rs](https://github.com/rust-lang/pkg-config-rs) |
 | `plist` | 1.10.0 | MIT | - | [https://github.com/ebarnard/rust-plist/](https://github.com/ebarnard/rust-plist/) |
 | `png` | 0.18.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/image-rs/image-png](https://github.com/image-rs/image-png) |
-| `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/taiki-e/portable-atomic](https://github.com/taiki-e/portable-atomic) |
-| `portable-atomic-util` | 0.2.7 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/taiki-e/portable-atomic-util](https://github.com/taiki-e/portable-atomic-util) |
 | `potential_utf` | 0.1.6 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `powerfmt` | 0.2.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/jhpratt/powerfmt](https://github.com/jhpratt/powerfmt) |
 | `precomputed-hash` | 0.1.1 | MIT | - | [https://github.com/emilio/precomputed-hash](https://github.com/emilio/precomputed-hash) |
@@ -306,8 +291,6 @@ Licence identifiers by crate count:
 | `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | `Apache-2.0` | [https://github.com/rust-windowing/raw-window-handle](https://github.com/rust-windowing/raw-window-handle) |
 | `redox_syscall` | 0.5.18 | MIT | - | [https://gitlab.redox-os.org/redox-os/syscall](https://gitlab.redox-os.org/redox-os/syscall) |
 | `redox_users` | 0.5.2 | MIT | - | [https://gitlab.redox-os.org/redox-os/users](https://gitlab.redox-os.org/redox-os/users) |
-| `ref-cast` | 1.0.27 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/ref-cast](https://github.com/dtolnay/ref-cast) |
-| `ref-cast-impl` | 1.0.27 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/ref-cast](https://github.com/dtolnay/ref-cast) |
 | `regex` | 1.13.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/regex](https://github.com/rust-lang/regex) |
 | `regex-automata` | 0.4.18 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/regex](https://github.com/rust-lang/regex) |
 | `regex-syntax` | 0.8.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/regex](https://github.com/rust-lang/regex) |
@@ -315,17 +298,15 @@ Licence identifiers by crate count:
 | `rfd` | 0.18.0 | MIT | - | [https://github.com/PolyMeilex/rfd](https://github.com/PolyMeilex/rfd) |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | - | [https://github.com/briansmith/ring](https://github.com/briansmith/ring) |
 | `rsqlite-vfs` | 0.2.0 | MIT | - | [https://github.com/Spxg/sqlite-wasm-rs](https://github.com/Spxg/sqlite-wasm-rs) |
-| `rusqlite` | 0.43.0 | MIT | - | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
+| `rusqlite` | 0.44.0 | MIT | - | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
 | `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/djc/rustc-version-rs](https://github.com/djc/rustc-version-rs) |
-| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | `Apache-2.0` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
+| `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT | `Apache-2.0` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
 | `rustls-pki-types` | 1.15.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rustls/pki-types](https://github.com/rustls/pki-types) |
 | `rustls-webpki` | 0.103.16 | ISC | - | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/rustversion](https://github.com/dtolnay/rustversion) |
 | `same-file` | 1.0.6 | Unlicense/MIT | `MIT` | [https://github.com/BurntSushi/same-file](https://github.com/BurntSushi/same-file) |
 | `schemars` | 0.8.22 | MIT | - | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
-| `schemars` | 0.9.0 | MIT | - | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
-| `schemars` | 1.2.2 | MIT | - | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
 | `schemars_derive` | 0.8.22 | MIT | - | [https://github.com/GREsau/schemars](https://github.com/GREsau/schemars) |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/bluss/scopeguard](https://github.com/bluss/scopeguard) |
 | `selectors` | 0.41.0 | MPL-2.0 | - | [https://github.com/servo/stylo](https://github.com/servo/stylo) |
@@ -350,10 +331,9 @@ Licence identifiers by crate count:
 | `slab` | 0.4.12 | MIT | - | [https://github.com/tokio-rs/slab](https://github.com/tokio-rs/slab) |
 | `smallvec` | 1.15.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/servo/rust-smallvec](https://github.com/servo/rust-smallvec) |
 | `socket2` | 0.6.5 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/socket2](https://github.com/rust-lang/socket2) |
-| `softbuffer` | 0.4.8 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-windowing/softbuffer](https://github.com/rust-windowing/softbuffer) |
 | `soup3` | 0.9.0 | MIT | - | [https://gitlab.gnome.org/World/Rust/soup3-rs](https://gitlab.gnome.org/World/Rust/soup3-rs) |
 | `soup3-sys` | 0.9.0 | MIT | - | [https://gitlab.gnome.org/World/Rust/soup3-rs](https://gitlab.gnome.org/World/Rust/soup3-rs) |
-| `sqlite-wasm-rs` | 0.6.3 | MIT | - | [https://github.com/Spxg/sqlite-wasm-rs](https://github.com/Spxg/sqlite-wasm-rs) |
+| `sqlite-wasm-rs` | 0.7.1 | MIT | - | [https://github.com/Spxg/sqlite-wasm-rs](https://github.com/Spxg/sqlite-wasm-rs) |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/storyyeller/stable_deref_trait](https://github.com/storyyeller/stable_deref_trait) |
 | `static_vcruntime` | 3.0.0 | MIT OR Apache-2.0 OR Zlib | `Apache-2.0` | [https://github.com/ChrisDenton/static_vcruntime](https://github.com/ChrisDenton/static_vcruntime) |
 | `string_cache` | 0.11.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/servo/string-cache](https://github.com/servo/string-cache) |
@@ -370,16 +350,16 @@ Licence identifiers by crate count:
 | `tao` | 0.38.0 | Apache-2.0 | - | [https://github.com/tauri-apps/tao](https://github.com/tauri-apps/tao) |
 | `tao-macros` | 0.1.4 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/tauri-apps/tao](https://github.com/tauri-apps/tao) |
 | `target-lexicon` | 0.13.5 | Apache-2.0 WITH LLVM-exception | - | [https://github.com/bytecodealliance/target-lexicon](https://github.com/bytecodealliance/target-lexicon) |
-| `tauri` | 2.13.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
-| `tauri-build` | 2.8.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
-| `tauri-codegen` | 2.8.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
-| `tauri-macros` | 2.8.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri` | 2.13.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-build` | 2.8.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-codegen` | 2.8.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-macros` | 2.8.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
 | `tauri-plugin` | 2.8.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
 | `tauri-plugin-dialog` | 2.9.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/plugins-workspace](https://github.com/tauri-apps/plugins-workspace) |
 | `tauri-plugin-fs` | 2.8.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/plugins-workspace](https://github.com/tauri-apps/plugins-workspace) |
-| `tauri-runtime` | 2.13.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
-| `tauri-runtime-wry` | 2.13.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
-| `tauri-utils` | 2.11.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-runtime` | 2.13.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-runtime-wry` | 2.14.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
+| `tauri-utils` | 2.11.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/tauri-apps/tauri](https://github.com/tauri-apps/tauri) |
 | `tauri-winres` | 0.3.7 | MIT | - | [https://github.com/tauri-apps/winres](https://github.com/tauri-apps/winres) |
 | `tendril` | 0.5.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/servo/html5ever](https://github.com/servo/html5ever) |
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
@@ -390,8 +370,6 @@ Licence identifiers by crate count:
 | `time-core` | 0.1.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/time-rs/time](https://github.com/time-rs/time) |
 | `time-macros` | 0.2.32 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/time-rs/time](https://github.com/time-rs/time) |
 | `tinystr` | 0.8.4 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
-| `tinyvec` | 1.12.0 | Zlib OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/Lokathor/tinyvec](https://github.com/Lokathor/tinyvec) |
-| `tinyvec_macros` | 0.1.1 | MIT OR Apache-2.0 OR Zlib | `Apache-2.0` | [https://github.com/Soveu/tinyvec_macros](https://github.com/Soveu/tinyvec_macros) |
 | `tokio` | 1.54.1 | MIT | - | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-util` | 0.7.19 | MIT | - | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `toml` | 1.1.4+spec-1.1.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
@@ -413,8 +391,8 @@ Licence identifiers by crate count:
 | `unicode-ident` | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | `Apache-2.0` | [https://github.com/dtolnay/unicode-ident](https://github.com/dtolnay/unicode-ident) |
 | `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/unicode-rs/unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) |
 | `untrusted` | 0.9.0 | ISC | - | [https://github.com/briansmith/untrusted](https://github.com/briansmith/untrusted) |
-| `ureq` | 3.5.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/algesten/ureq](https://github.com/algesten/ureq) |
-| `ureq-proto` | 0.7.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/algesten/ureq-proto](https://github.com/algesten/ureq-proto) |
+| `ureq` | 3.6.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/algesten/ureq](https://github.com/algesten/ureq) |
+| `ureq-proto` | 0.7.3 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/algesten/ureq-proto](https://github.com/algesten/ureq-proto) |
 | `url` | 2.5.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/servo/rust-url](https://github.com/servo/rust-url) |
 | `urlpattern` | 0.6.0 | MIT | - | [https://github.com/denoland/rust-urlpattern](https://github.com/denoland/rust-urlpattern) |
 | `utf8-zero` | 0.8.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/algesten/utf8-zero](https://github.com/algesten/utf8-zero) |
@@ -455,10 +433,12 @@ Licence identifiers by crate count:
 | `windows-future` | 0.3.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `windows-link` | 0.101.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `windows-sys` | 0.101.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | 0.45.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
@@ -498,7 +478,7 @@ Licence identifiers by crate count:
 | `zerotrie` | 0.2.5 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `zerovec` | 0.11.8 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `zerovec-derive` | 0.11.6 | Unicode-3.0 | - | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
-| `zip` | 9.9.0 | MIT | - | [https://github.com/zip-rs/zip2](https://github.com/zip-rs/zip2) |
+| `zip` | 9.10.1 | MIT | - | [https://github.com/zip-rs/zip2](https://github.com/zip-rs/zip2) |
 | `zlib-rs` | 0.6.7 | Zlib | - | [https://github.com/trifectatechfoundation/zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) |
 | `zmij` | 1.0.23 | MIT | - | [https://github.com/dtolnay/zmij](https://github.com/dtolnay/zmij) |
 | `zopfli` | 0.8.3 | Apache-2.0 | - | [https://github.com/zopfli-rs/zopfli](https://github.com/zopfli-rs/zopfli) |
@@ -611,7 +591,7 @@ licence text alone does not discharge the obligation: MIT requires the copyright
 notice in all copies, BSD requires it retained, and Apache-2.0 section 4(d)
 requires the contents of a NOTICE file to be propagated.
 
-Notices recovered for 315 of 445 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
+Notices recovered for 299 of 425 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
 
 **adler2 2.0.1**
 
@@ -625,11 +605,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2016 Dropbox, Inc.
 
-**android_system_properties 0.1.6**
-
-- Copyright 2016 Nicolas Silva
-- Copyright (c) 2013 Nicolas Silva
-
 **atomic-waker 1.1.2**
 
 - Copyright (c) 2016 Alex Crichton
@@ -638,6 +613,19 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 **autocfg 1.5.1**
 
 - Copyright (c) 2018 Josh Stone
+
+**aws-lc-sys 0.48.0**
+
+- Copyright (c) 2014-2024 Google Inc.
+- Copyright (c) 2025-2026 Google Inc.
+- Copyright (c) 1998-2011 The OpenSSL Project. All rights reserved.
+- Copyright (c) 1995-1998 Eric Young (eay@cryptsoft.com). All rights reserved.
+- Copyright (c) The mlkem-native project authors.
+- Copyright (c) The mldsa-native project authors.
+- Copyright (c) 2015-2020 the fiat-crypto authors.
+- Copyright (C) 2017 - 2025, Stephan Mueller <smueller@chronox.de>.
+- Copyright 2008 Google Inc.
+- Copyright (c) The Go Authors. All rights reserved.
 
 **base64 0.21.7**
 
@@ -659,10 +647,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2023 The Rust Project Developers
 
-**bitflags 1.3.2**
-
-- Copyright (c) 2014 The Rust Project Developers
-
 **bitflags 2.13.1**
 
 - Copyright (c) 2014 The Rust Project Developers
@@ -680,17 +664,9 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2016 Dropbox, Inc.
 
-**bs58 0.5.1**
-
-- Copyright (c) 2016 The roaring-rs developers.
-
 **bumpalo 3.20.3**
 
 - Copyright (c) 2019 Nick Fitzgerald
-
-**bytemuck 1.25.2**
-
-- Copyright (c) 2019 Daniel "Lokathor" Gee.
 
 **byteorder 1.5.0**
 
@@ -720,9 +696,9 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2020 Katharos Technology
 
-**chrono 0.4.45**
+**cmake 0.1.58**
 
-- Copyright (c) 2014, Kang Seonghoon.
+- Copyright (c) 2014 Alex Crichton
 
 **combine 4.6.8**
 
@@ -792,14 +768,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright 2014-2018 David Henningsson <diwic@ubuntu.com> and other contributors
 - Copyright (c) 2014-2018 David Henningsson <diwic@ubuntu.com> and other contributors
-
-**defmt 1.1.1**
-
-- Copyright (c) Ferrous Systems
-
-**defmt-macros 1.1.1**
-
-- Copyright (c) Ferrous Systems
 
 **deranged 0.5.8**
 
@@ -969,11 +937,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2015 The Rust Project Developers
 
-**hex 0.4.3**
-
-- Copyright (c) 2013-2014 The Rust Project Developers.
-- Copyright (c) 2015-2020 The rust-hex Developers
-
 **html5ever 0.40.1**
 
 - Copyright (c) 2014 The html5ever Project Developers
@@ -1006,16 +969,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 **hyper-util 0.1.20**
 
 - Copyright (c) 2023-2025 Sean McArthur
-
-**iana-time-zone 0.1.65**
-
-- Copyright 2020 Andrew Straw
-- Copyright (c) 2020 Andrew D. Straw
-
-**iana-time-zone-haiku 0.1.2**
-
-- Copyright 2020 Andrew Straw
-- Copyright (c) 2020 Andrew D. Straw
 
 **ico 0.6.0**
 
@@ -1082,26 +1035,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2013-2017, The Gtk-rs Project Developers.
 
-**jiff 0.2.35**
-
-- Copyright (c) 2015 Andrew Gallant
-
-**jiff-core 0.1.0**
-
-- Copyright (c) 2015 Andrew Gallant
-
-**jiff-static 0.2.35**
-
-- Copyright (c) 2015 Andrew Gallant
-
-**jiff-tzdb 0.1.8**
-
-- Copyright (c) 2015 Andrew Gallant
-
-**jiff-tzdb-platform 0.1.3**
-
-- Copyright (c) 2015 Andrew Gallant
-
 **jni 0.21.1**
 
 - Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors
@@ -1113,6 +1046,10 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 **jni-sys 0.4.1**
 
 - Copyright (c) 2015 The rust-jni-sys Developers
+
+**jobserver 0.1.36**
+
+- Copyright (c) 2014 Alex Crichton
 
 **js-sys 0.3.104**
 
@@ -1153,7 +1090,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2023 4lDO2
 
-**libsqlite3-sys 0.40.0**
+**libsqlite3-sys 0.41.0**
 
 - Copyright (c) 2014 The rusqlite developers
 
@@ -1220,10 +1157,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 **num-conv 0.2.2**
 
 - Copyright (c) Jacob Pratt
-
-**num-traits 0.2.19**
-
-- Copyright (c) 2014 The Rust Project Developers
 
 **num_enum 0.7.6**
 
@@ -1350,7 +1283,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 - Copyright 2015 The Chromium Authors. All rights reserved.
 - Copyright 2015-2025 Brian Smith.
 
-**rusqlite 0.43.0**
+**rusqlite 0.44.0**
 
 - Copyright (c) 2014 The rusqlite developers
 
@@ -1358,7 +1291,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2016 The Rust Project Developers
 
-**rustls 0.23.46**
+**rustls 0.23.49**
 
 - Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
 - Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -1377,14 +1310,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 - Copyright (c) 2017 Andrew Gallant
 
 **schemars 0.8.22**
-
-- Copyright (c) 2019 Graham Esau
-
-**schemars 0.9.0**
-
-- Copyright (c) 2019 Graham Esau
-
-**schemars 1.2.2**
 
 - Copyright (c) 2019 Graham Esau
 
@@ -1449,10 +1374,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2014 Alex Crichton
 
-**softbuffer 0.4.8**
-
-- Copyright 2022 Kirill Chibisov
-
 **soup3 0.9.0**
 
 - Copyright (c) 2013-2017, The Gtk-rs Project Developers.
@@ -1461,7 +1382,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2013-2017, The Gtk-rs Project Developers.
 
-**sqlite-wasm-rs 0.6.3**
+**sqlite-wasm-rs 0.7.1**
 
 - Copyright (c) 2024 Spxg
 
@@ -1505,19 +1426,19 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2022 - Present Tauri Apps Contributors
 
-**tauri 2.13.0**
+**tauri 2.13.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-build 2.8.0**
+**tauri-build 2.8.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-codegen 2.8.0**
+**tauri-codegen 2.8.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-macros 2.8.0**
+**tauri-macros 2.8.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
@@ -1529,15 +1450,15 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-runtime 2.13.0**
+**tauri-runtime 2.13.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-runtime-wry 2.13.0**
+**tauri-runtime-wry 2.14.0**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
-**tauri-utils 2.11.0**
+**tauri-utils 2.11.1**
 
 - Copyright (c) 2017 - Present Tauri Apps Contributors
 
@@ -1565,15 +1486,6 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 **tinystr 0.8.4**
 
 - Copyright © 2020-2024 Unicode, Inc.
-
-**tinyvec 1.12.0**
-
-- Copyright (c) 2019 Daniel "Lokathor" Gee.
-
-**tinyvec_macros 0.1.1**
-
-- Copyright 2020 Tomasz "Soveu" Marx
-- Copyright (c) 2020 Soveu
 
 **tokio 1.54.1**
 
@@ -1653,11 +1565,11 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright 2015-2016 Brian Smith.
 
-**ureq 3.5.2**
+**ureq 3.6.1**
 
 - Copyright (c) 2019 Martin Algesten
 
-**ureq-proto 0.7.1**
+**ureq-proto 0.7.3**
 
 - Copyright 2022 Martin Algesten
 
@@ -1781,6 +1693,10 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) Microsoft Corporation.
 
+**windows-link 0.101.0**
+
+- Copyright (c) Microsoft Corporation.
+
 **windows-link 0.2.1**
 
 - Copyright (c) Microsoft Corporation.
@@ -1794,6 +1710,10 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 - Copyright (c) Microsoft Corporation.
 
 **windows-strings 0.5.1**
+
+- Copyright (c) Microsoft Corporation.
+
+**windows-sys 0.101.0**
 
 - Copyright (c) Microsoft Corporation.
 
@@ -1937,7 +1857,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright © 2020-2024 Unicode, Inc.
 
-**zip 9.9.0**
+**zip 9.10.1**
 
 - Copyright (c) 2014 Mathijs van de Nes
 
