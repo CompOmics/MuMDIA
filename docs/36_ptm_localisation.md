@@ -13,9 +13,11 @@ A modification search lists every placement of a variable modification as its ow
 Positional isomers (the same residues, charge and modification composition, differing only in
 where the modification sits) are separate candidates. They do not compete with each other:
 under `compete.group_by = peptidoform_charge` each competes only against its own alternative
-peaks (`compete.rs`), and shadow demotion exempts its own base peptide (`shadow.rs`). Several
-isomers are therefore accepted on one chromatographic peak, each with its own q-value, and the
-peptidoform-level q says nothing about which site is right.
+peaks (`compete.rs`), and shadow demotion exempts its own base peptide (`shadow.rs`). With
+`compete.single_site_per_peak = false` several isomers are therefore accepted on one
+chromatographic peak, each with its own q-value. The default keeps one of them per peak
+(docs/11, "one placement per peak"), and the peptidoform-level q still says nothing about which
+site is right.
 
 Measured on the twelve-run Arabidopsis phospho diaPASEF experiment (section 7): 60,923
 accepted phospho precursor rows per run on `run_psm_q` fall into 29,103 isomer groups; 52% of

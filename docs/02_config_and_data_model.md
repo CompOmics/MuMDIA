@@ -783,7 +783,7 @@ requiring entrapment/target-decoy FDR validation before use.
 | `margin` | 0.0 | score margin for `margin_gated` |
 | `unique_evidence_min_fragments` | 2 | min unique fragments for `unique_evidence` |
 | `emit_competition_audit` | `false` | **default-off** writes `<out>.compete_audit.parquet` |
-| `single_site_per_peak` | `false` | **default-off** keeps the best placement of a peptide's modifications per chromatographic peak (docs/11) |
+| `single_site_per_peak` | `true` | keeps the best placement of a peptide's modifications per chromatographic peak (docs/11) |
 
 ### `QuantConfig`
 

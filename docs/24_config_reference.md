@@ -438,7 +438,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `margin` | `f64` | `0.0` | gated | Score margin (in `prelim_score` units) required to remove a loser under `margin_gated`. A loser closer than this to the winner is kept. |
 | `unique_evidence_min_fragments` | `usize` | `2` |  | Minimum unique-fragment evidence a loser must have to survive under `unique_evidence`: its `n_matched_fragments` x (1 - `peak_contested_frac`), which is the matched-fragment count itself unless `extract.emit_contested_features` is on. |
 | `emit_competition_audit` | `bool` | `false` | diagnostic | Diagnostic: when true, write `<out>.compete_audit.parquet` recording every removed candidate with its group, winner, scores, and removal reason. |
-| `single_site_per_peak` | `bool` | `false` | benchmark-gated | Keep one placement of a peptide's modifications per chromatographic peak: of the rows with the same residues, modification composition, charge and label, one whose apex lies inside the elution bounds of a higher `prelim_score` row, or whose own bounds hold that row's apex, is removed before rescoring. Placements that elute apart stay. Applied after `group_by`/`mode`, to targets and decoys alike. Benchmark-gated (docs/11_compete_rescore_fdr.md): it changes the population that is rescored and counted. Omitted from the canonical configuration at its default. |
+| `single_site_per_peak` | `bool` | `true` |  | Keep one placement of a peptide's modifications per chromatographic peak: of the rows with the same residues, modification composition, charge and label, one whose apex lies inside the elution bounds of a higher `prelim_score` row, or whose own bounds hold that row's apex, is removed before rescoring. Placements that elute apart stay. Applied after `group_by`/`mode`, to targets and decoys alike, for every modification (docs/11_compete_rescore_fdr.md). `false`, the previous behaviour, keeps every placement and is omitted from the canonical configuration. |
 
 ## rescore
 
@@ -1489,4 +1489,4 @@ instead of looking like an absent field.
 
 24 structs and 383 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 2 named profile(s), 105 environment variables read and 29 set.
 
-33 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
+32 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

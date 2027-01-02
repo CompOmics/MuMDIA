@@ -315,8 +315,8 @@ input rows, and under `group_by = peptidoform_charge` on the same input it was 0
 ### compete: one placement per peak
 
 Under `peptidoform_charge` every placement of a modification is a precursor of its own, so one
-phosphopeptide peak usually yields several accepted rows that differ only in the site (docs/36
-section 1). `compete.single_site_per_peak` (opt-in, default `false`) keeps one. After the
+phosphopeptide peak would usually yield several accepted rows that differ only in the site
+(docs/36 section 1). `compete.single_site_per_peak` (default `true`) keeps one. After the
 grouping above, the rows that share residues, modification composition, charge and label are
 visited by descending `prelim_score` (`placement_losers`), and a row is removed when its apex
 lies inside the elution bounds of a row already kept, or its own bounds hold that row's apex.
@@ -329,8 +329,13 @@ synthetic phosphopeptides with known sites (18 Lumos runs, one seed), the accept
 with the highest final score was right for 56.2% of the phosphopeptides, a random accepted one
 for 56.0%, and the one with the highest `prelim_score` for 70.4%. The option therefore fixes the
 counting, not the localisation: read a site only where `localise` (docs/36) calls it localised.
-It is benchmark-gated, because it changes the population that is rescored: the identifications
-and the entrapment rate with it on are not measured yet.
+
+It applies to every modification, so a search with oxidised methionine only loses the second
+placement of peptides with two or more methionines. It compares residues and modification names,
+not masses: isobaric peptides and isobaric modifications are left to shadow demotion. Counts of
+modified precursors fall by the placements that were counted more than once, so they do not
+compare with a search made with `false`, which keeps every placement and the previous
+configuration hash.
 
 ### compete: cost
 
@@ -925,7 +930,7 @@ The fields below are the live ones this subsystem reads.
 | `margin` | `0.0` | score margin required to remove a loser under `margin_gated` (compete.rs:379) |
 | `unique_evidence_min_fragments` | `2` | min unique-fragment evidence, `n_matched_fragments * (1 - peak_contested_frac)`, for a loser to survive under `unique_evidence` (compete.rs:361-366) |
 | `emit_competition_audit` | `false` | write `<out>.compete_audit.parquet` (compete.rs:193) |
-| `single_site_per_peak` | `false` | keep the best placement of a peptide's modifications per chromatographic peak; "One placement per peak" above |
+| `single_site_per_peak` | `true` | keep the best placement of a peptide's modifications per chromatographic peak; "One placement per peak" above |
 
 All non-default `mode` values are part of the sensitivity program and are
 default-off; the production chain uses `winner_take_all` and is byte-identical
