@@ -23,8 +23,9 @@ use std::io::{BufRead, BufReader, Write};
 const PPM: f64 = 10.0;
 /// Largest distance in predicted retention time, as a share of the library's 1-99% range.
 const RT_SHARE: f64 = 0.05;
-/// Smallest share of the reported peptide's bonds whose fragments the other one has too.
-const MIN_SHARED: f64 = 0.5;
+/// Smallest share of the reported peptide's bonds whose fragments the other one has too. Below
+/// it a pair keeps a median of 5 or more library fragments of its own (docs/12).
+const MIN_SHARED: f64 = 0.7;
 /// Peptidoforms named in `isobars`; `n_isobars` counts all of them.
 const MAX_LISTED: usize = 10;
 

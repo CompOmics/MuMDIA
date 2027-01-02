@@ -275,11 +275,15 @@ before `precursor_q` existed is reported without the file, with a warning.
 columns of `peptides.tsv` and `precursors.tsv` list the near-isobars a reported precursor has in
 the searched library: target peptidoforms of the same charge, with a precursor m/z within
 10 ppm, a predicted iRT within 5% of the library's 1st to 99th percentile range, and at least
-half of the row's bonds at the same prefix mass, which is where two peptides of one mass have the
+70% of the row's bonds at the same prefix mass, which is where two peptides of one mass have the
 same b and y fragments. That covers I/L, residues in another order, equal-mass residues (GG and
 N), a modification on another residue, and a modification that equals a residue difference.
 `n_isobars` counts them and `isobars` names up to ten, those that share most bonds first. Both are empty for
-a row that is not in the library table. The columns say which other peptides the evidence
+a row that is not in the library table. The 70% comes from the 12 library fragments of 3,000
+listed precursors each of the ProteoBench Astral and AIF searches: pairs that share 50 to 70% of
+their bonds keep a median of 5 to 7 fragments of their own, and the isobar is itself accepted
+for 17 to 23% of them; from 70% on it is 0 to 4 fragments and 39 to 67%. At 70%, 2.0% of the accepted
+precursors of both searches have a listed isobar. The columns say which other peptides the evidence
 could belong to, not which of them is right, and not that the other one was observed. They are
 written after the q-values and the classifier never sees them: the number of isobars describes
 the library and not the signal, and a feature that differs between targets and decoys would

@@ -279,7 +279,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 - **Isobar columns in the reports (`output.isobars`, off by default; `mumdia report
   --isobar-library` for a finished search).** `peptides.tsv` and `precursors.tsv` gain
   `n_isobars` and `isobars`: the library's target peptidoforms of the same charge and mass that
-  elute at a similar predicted time and share at least half of the fragment masses, such as
+  elute at a similar predicted time and share at least 70% of the fragment masses, such as
   I/L, residues in another order or a modification on another residue (docs/12, "Isobar
   columns"). Scores, q-values, quantities, rows and the configuration hash do not change.
 
