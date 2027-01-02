@@ -3577,6 +3577,15 @@ pub struct CompeteConfig {
     /// Diagnostic: when true, write `<out>.compete_audit.parquet` recording every
     /// removed candidate with its group, winner, scores, and removal reason.
     pub emit_competition_audit: bool,
+    /// Keep one placement of a peptide's modifications per chromatographic peak: of the
+    /// rows with the same residues, modification composition, charge and label, one whose
+    /// apex lies inside the elution bounds of a higher `prelim_score` row, or whose own
+    /// bounds hold that row's apex, is removed before rescoring. Placements that elute apart
+    /// stay. Applied after `group_by`/`mode`, to targets and decoys alike, for every
+    /// modification (docs/11_compete_rescore_fdr.md). `false`, the previous behaviour, keeps
+    /// every placement and is omitted from the canonical configuration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub single_site_per_peak: bool,
 }
 impl Default for CompeteConfig {
     fn default() -> Self {
@@ -3587,6 +3596,7 @@ impl Default for CompeteConfig {
             margin: 0.0,
             unique_evidence_min_fragments: 2,
             emit_competition_audit: false,
+            single_site_per_peak: true,
         }
     }
 }

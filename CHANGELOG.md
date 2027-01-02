@@ -276,6 +276,16 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **One placement of a peptide's modifications is kept per chromatographic peak
+  (`compete.single_site_per_peak`, new, default `true`; docs/11_compete_rescore_fdr.md).**
+  Competition kept every placement of a modification as its own precursor, so one
+  phosphopeptide peak was usually reported several times with different sites. Compete now keeps
+  the placement with the highest `prelim_score` among the rows of one peptide, modification
+  composition, charge and label that share an elution peak, targets and decoys alike;
+  placements that elute apart both stay. It applies to every modification, oxidation of
+  peptides with two or more methionines included, and lowers the counts of a modification
+  search that counts placements. `false` restores the previous competition and configuration
+  hash.
 - **DeepLC 4.6.1 is pinned across all shipped environments and becomes the engine floor
   (`MIN_DEEPLC_VERSION = (4, 6, 1)`), and per-run base-model RT calibration now uses
   DeepLC 4.6.0's `LatentIRLSCalibration` (`scripts/deeplc_finetune.py`,

@@ -1864,27 +1864,27 @@ mod tests {
             par: 2,
             pool_threads: Some(2),
         };
+        // Every thread of each pool: an item runs on either one, so two phases that share a
+        // pool need not land on the same thread.
         let ids1: HashSet<_> = bank
-            .map_pooled(
-                plan,
-                &[0usize, 1, 2, 3],
-                |_| Ok(std::thread::current().id()),
-            )
+            .map_pooled(plan, &[0usize, 1, 2, 3], |_| {
+                Ok(rayon::broadcast(|_| std::thread::current().id()))
+            })
             .unwrap()
             .into_iter()
+            .flatten()
             .collect();
         let n_idle = bank.idle.lock().unwrap().len();
         assert!((1..=2).contains(&n_idle), "unexpected idle len {n_idle}");
         assert!(bank.idle.lock().unwrap().iter().all(|(w, _)| *w == 2));
 
         let ids2: HashSet<_> = bank
-            .map_pooled(
-                plan,
-                &[0usize, 1, 2, 3],
-                |_| Ok(std::thread::current().id()),
-            )
+            .map_pooled(plan, &[0usize, 1, 2, 3], |_| {
+                Ok(rayon::broadcast(|_| std::thread::current().id()))
+            })
             .unwrap()
             .into_iter()
+            .flatten()
             .collect();
         assert!(
             ids1.intersection(&ids2).next().is_some(),
